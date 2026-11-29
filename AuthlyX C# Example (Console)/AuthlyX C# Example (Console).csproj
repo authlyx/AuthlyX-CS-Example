@@ -5,7 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Condition="'$(AuthlyXSmokeProbe)' == 'true'" Include="../../tests/CSharp/ExampleEntryPoint.cs" Link="Testing/ExampleEntryPoint.cs" />
-    <Reference Include="System.Net.Http" /><PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" /><PackageReference Include="Newtonsoft.Json" Version="13.0.4" /><PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+    <Reference Include="System.Net.Http" /><PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" /><PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
   </ItemGroup>
 </Project>

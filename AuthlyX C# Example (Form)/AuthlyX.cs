@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http;
 using System.Runtime.InteropServices;
@@ -25,7 +26,7 @@ namespace AuthlyXSDK
     public sealed class AuthlyX : IDisposable
     {
         private UserData currentUserData = new UserData();
-        private JObject? identitySnapshot;
+        private JObject identitySnapshot;
         public UserData user => HasAccess ? currentUserData : UserData.Empty;
         public UserData userData => user;
         private readonly ClientOptions options;
@@ -33,26 +34,26 @@ namespace AuthlyXSDK
         private readonly HttpClient http;
         private readonly SemaphoreSlim gate = new SemaphoreSlim(1, 1);
         private readonly CancellationTokenSource lifetime = new CancellationTokenSource();
-        private CancellationTokenSource? heartbeat;
-        private readonly byte[] seed = Array.Empty<byte>();
-        private readonly AuthlyXException? storageFailure;
+        private CancellationTokenSource heartbeat;
+        private readonly byte[] seed = new byte[0];
+        private readonly AuthlyXException storageFailure;
         private readonly string storageName, identityName, publicPem, installationHash;
-        private string? token, sessionId, appId, identityId, slot;
-        private JObject? offline, credential;
+        private string token, sessionId, appId, identityId, slot;
+        private JObject offline, credential;
         private bool offlineSession;
         private int updateOffered;
         private long serverEpoch, anchorTicks, anchorWall, deadline;
         private double heartbeatSeconds = 600, jitterSeconds = 15;
         private bool disposed, loggingOut;
-        public event Action<ConnectionState>? ConnectionChanged;
-        public event Action<AuthlyXException>? SessionInvalidated;
+        public event Action<ConnectionState> ConnectionChanged;
+        public event Action<AuthlyXException> SessionInvalidated;
         public ConnectionState Connection { get; private set; } = ConnectionState.Disconnected;
 
 #if NET8_0_OR_GREATER
         [System.Runtime.Versioning.SupportedOSPlatform("windows")]
 #endif
         public AuthlyX(string appKey, string version, TimeSpan? requestTimeout = null,
-                       int retryLimit = 2, bool debug = false, string? api = null,
+                       int retryLimit = 2, bool debug = false, string api = null,
                        string heartbeat = "server", bool updatePrompt = true)
             : this(configured_options(appKey, version, requestTimeout, retryLimit, debug, api,
                                       heartbeat, updatePrompt))
@@ -64,7 +65,7 @@ namespace AuthlyXSDK
             const string windowsAssembly =
                 "System.Security.Principal.WindowsIdentity, System.Security.Principal.Windows";
             const string frameworkAssembly = "System.Security.Principal.WindowsIdentity, mscorlib";
-            Type? identityType =
+            Type identityType =
                 Type.GetType(windowsAssembly, false) ?? Type.GetType(frameworkAssembly, false);
 
             if (identityType == null)
@@ -100,7 +101,7 @@ namespace AuthlyXSDK
 #endif
         private static ClientOptions configured_options(string appKey, string version,
                                                         TimeSpan? requestTimeout, int retryLimit,
-                                                        bool debug, string? api, string heartbeat,
+                                                        bool debug, string api, string heartbeat,
                                                         bool updatePrompt)
         {
             if (heartbeat != "server" && heartbeat != "manual")
@@ -219,7 +220,7 @@ namespace AuthlyXSDK
             catch
             {
                 Array.Clear(seed, 0, seed.Length);
-                seed = Array.Empty<byte>();
+                seed = new byte[0];
                 publicPem = "";
                 installationHash = "";
                 offline = null;
@@ -229,6 +230,12 @@ namespace AuthlyXSDK
                 storageFailure = new AuthlyXException(
                     "STORAGE_INVALID", "Protected SDK state could not be read or saved.",
                     FailureKind.Storage);
+            }
+            // .NET Framework 4.5 to 4.6 leave TLS 1.2 off unless the system default is used.
+            if (ServicePointManager.SecurityProtocol != 0 &&
+                (ServicePointManager.SecurityProtocol & SecurityProtocolType.Tls12) == 0)
+            {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
             }
             http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) {
                 Timeout = Timeout.InfiniteTimeSpan
@@ -245,7 +252,9 @@ namespace AuthlyXSDK
 
             return copy;
         }
-        private static long WallNow() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        private static long WallNow() => UnixMilliseconds(DateTimeOffset.UtcNow);
+        private static long UnixMilliseconds(DateTimeOffset value) =>
+            (value.UtcTicks - 621355968000000000L) / TimeSpan.TicksPerMillisecond;
         private void Anchor(long serverTime)
         {
             serverEpoch = serverTime;
@@ -296,8 +305,8 @@ namespace AuthlyXSDK
                 var saved = options.Storage.Load(storageName + ".offline");
                 if (saved != null && Protocol.Parse(saved)["slots"] is JArray list)
                 {
-                    return list.Select(item => (string?)item).Where(item => item != null)
-                        .Select(item => item!).ToList();
+                    return list.Select(item => (string)item).Where(item => item != null)
+                        .Select(item => item).ToList();
                 }
             }
             catch
@@ -319,7 +328,7 @@ namespace AuthlyXSDK
                                          Newtonsoft.Json.Formatting.None));
             }
         }
-        private JObject? LoadRecord(string value)
+        private JObject LoadRecord(string value)
         {
             try
             {
@@ -331,14 +340,14 @@ namespace AuthlyXSDK
                 return null;
             }
         }
-        private void Forget(string? value)
+        private void Forget(string value)
         {
             if (string.IsNullOrEmpty(value))
             {
                 return;
             }
 
-            options.Storage.Delete(RecordName(value!));
+            options.Storage.Delete(RecordName(value));
             SaveSlots(Slots().Where(item => item != value).ToList());
         }
         private void ClearOffline()
@@ -438,7 +447,7 @@ namespace AuthlyXSDK
                                     "X-AuthlyX-Signature",
                                     Protocol.Sign(seed,
                                                   Protocol.Json(Protocol.RequestProof(
-                                                      path, body, nonce, timestamp, token!))));
+                                                      path, body, nonce, timestamp, token))));
                             }
                             using (var response =
                                        await http
@@ -504,11 +513,11 @@ namespace AuthlyXSDK
                                 var value = Protocol.VerifyResponse(outer, (int)response.StatusCode,
                                                                     path, body, nonce, responseKeys,
                                                                     out var serverTime);
-                                Anchor(serverTime.ToUnixTimeMilliseconds());
+                                Anchor(UnixMilliseconds(serverTime));
                                 SetConnection(ConnectionState.Online);
-                                if (!(bool)value["success"]! || !response.IsSuccessStatusCode)
+                                if (!(bool)value["success"] || !response.IsSuccessStatusCode)
                                 {
-                                    string code = (string)value["code"]!;
+                                    string code = (string)value["code"];
                                     int status = (int)response.StatusCode;
                                     var kind = status == 429 || status >= 500 ? FailureKind.Network
                                                                               : FailureKind.Server;
@@ -534,9 +543,9 @@ namespace AuthlyXSDK
                                             continue;
                                         }
                                     }
-                                    throw new AuthlyXException(code, (string)value["message"]!,
+                                    throw new AuthlyXException(code, (string)value["message"],
                                                                kind, status,
-                                                               (string?)value["requestId"],
+                                                               (string)value["requestId"],
                                                                value["data"]);
                                 }
                                 return value;
@@ -609,7 +618,7 @@ namespace AuthlyXSDK
                 {
                     var check = await Send("/v3/session/check", new JObject(), true, true, cancel)
                                     .ConfigureAwait(false);
-                    AcceptLease((JObject)check["data"]!);
+                    AcceptLease((JObject)check["data"]);
                 }
                 return await Send(path, data, authenticated, retryable, cancel)
                     .ConfigureAwait(false);
@@ -816,12 +825,12 @@ namespace AuthlyXSDK
             }
         }
 
-        private string[]? UpdatePrompt(JToken? data, string code, string message)
+        private string[] UpdatePrompt(JToken data, string code, string message)
         {
-            if (!options.UpdatePrompt || !RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ||
+            if (!options.UpdatePrompt || Environment.OSVersion.Platform != PlatformID.Win32NT ||
                 !(data is JObject body) || !(body["update"] is JObject update))
                 return null;
-            string Text(string key) => update[key]?.Type == JTokenType.String ? (string)update[key]! : "";
+            string Text(string key) => update[key]?.Type == JTokenType.String ? (string)update[key] : "";
             string url = Text("url"), latest = Text("version"), notes = Text("notes");
             if (!url.StartsWith("https://", StringComparison.Ordinal) &&
                 !url.StartsWith("http://", StringComparison.Ordinal))
@@ -829,7 +838,7 @@ namespace AuthlyXSDK
             bool required = code == "UPDATE_REQUIRED" || code == "VERSION_MISMATCH";
             if (!required)
             {
-                if (body["updateAvailable"]?.Type != JTokenType.Boolean || !(bool)body["updateAvailable"]! ||
+                if (body["updateAvailable"]?.Type != JTokenType.Boolean || !(bool)body["updateAvailable"] ||
                     url == "" || Interlocked.Exchange(ref updateOffered, 1) == 1)
                     return null;
             }
@@ -934,7 +943,7 @@ namespace AuthlyXSDK
                                              new JObject { ["appKey"] = options.AppKey,
                                                            ["installationPublicKey"] = publicPem },
                                              false, false, cancel)
-                                      .ConfigureAwait(false))["data"]!;
+                                      .ConfigureAwait(false))["data"];
                 }
                 catch (AuthlyXException error) when (error.Kind == FailureKind.Network &&
                                                      type != "register")
@@ -958,11 +967,11 @@ namespace AuthlyXSDK
                 request["signature"] = signature;
                 var value =
                     await Send("/v3/login", request, false, false, cancel).ConfigureAwait(false);
-                appId = (string)Protocol.Parse((string)challenge["payload"]!)["appId"]!;
-                var data = (JObject)value["data"]!;
-                token = (string)data["token"]!;
-                sessionId = (string)data["sessionId"]!;
-                identityId = (string)data["identityId"]!;
+                appId = (string)Protocol.Parse((string)challenge["payload"])["appId"];
+                var data = (JObject)value["data"];
+                token = (string)data["token"];
+                sessionId = (string)data["sessionId"];
+                identityId = (string)data["identityId"];
                 string kind = type == "register" ? "user" : type;
                 slot = SlotOf(kind, username, license);
                 var salt = Protocol.Random(16);
@@ -976,7 +985,7 @@ namespace AuthlyXSDK
                 identitySnapshot = new JObject { ["identityId"] = data["identityId"],
                                                  ["identity"] = data["identity"]?.DeepClone() };
                 StartHeartbeat();
-                var prompt = UpdatePrompt(data, (string?)value["code"] ?? "", (string?)value["message"] ?? "");
+                var prompt = UpdatePrompt(data, (string)value["code"] ?? "", (string)value["message"] ?? "");
                 if (prompt != null)
                     new Thread(() => ShowUpdate(prompt)) { IsBackground = true }.Start();
                 return Result<SessionInfo>.From(value);
@@ -988,18 +997,18 @@ namespace AuthlyXSDK
         }
         private void AcceptLease(JObject data)
         {
-            if (!DateTimeOffset.TryParse((string?)data["accessDeadline"],
+            if (!DateTimeOffset.TryParse((string)data["accessDeadline"],
                                          CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind,
                                          out var parsed) ||
-                parsed.ToUnixTimeMilliseconds() > TrustedNow() + 7200100 ||
-                parsed.ToUnixTimeMilliseconds() <= 0)
+                UnixMilliseconds(parsed) > TrustedNow() + 7200100 ||
+                UnixMilliseconds(parsed) <= 0)
             {
                 var error = new AuthlyXException(
                     "LEASE_INVALID", "The session deadline is invalid.", FailureKind.Security);
                 Invalidate(error);
                 throw error;
             }
-            deadline = parsed.ToUnixTimeMilliseconds();
+            deadline = UnixMilliseconds(parsed);
             if (data["features"] != null || data["featureValues"] != null ||
                 data["metadata"] != null)
             {
@@ -1017,8 +1026,8 @@ namespace AuthlyXSDK
             {
                 var value = await Send("/v3/session/check", new JObject(), true, true, cancel)
                                 .ConfigureAwait(false);
-                AcceptLease((JObject)value["data"]!);
-                currentUserData.UpdateAccess((JObject)value["data"]!);
+                AcceptLease((JObject)value["data"]);
+                currentUserData.UpdateAccess((JObject)value["data"]);
                 return Result<JObject>.From(value);
             }
             finally
@@ -1042,37 +1051,37 @@ namespace AuthlyXSDK
 
             var value =
                 await Execute("/v3/scripts/get", request, true, true, cancel).ConfigureAwait(false);
-            var data = (JObject)value["data"]!;
+            var data = (JObject)value["data"];
             try
             {
-                var manifest = Protocol.Parse((string)data["signedPayload"]!);
+                var manifest = Protocol.Parse((string)data["signedPayload"]);
                 if (manifest["issuedAt"] != null || manifest["expiresAt"] != null)
                 {
                     if (manifest["issuedAt"]?.Type != JTokenType.Integer ||
                         manifest["expiresAt"]?.Type != JTokenType.Integer ||
-                        (long)manifest["issuedAt"]! > TrustedNow() + 30000 ||
-                        (long)manifest["expiresAt"]! <= TrustedNow() ||
-                        (long)manifest["expiresAt"]! <= (long)manifest["issuedAt"]!)
+                        (long)manifest["issuedAt"] > TrustedNow() + 30000 ||
+                        (long)manifest["expiresAt"] <= TrustedNow() ||
+                        (long)manifest["expiresAt"] <= (long)manifest["issuedAt"])
                     {
                         throw new Exception();
                     }
                 }
                 if (manifest["minimumRevision"] != null &&
-                    (manifest["minimumRevision"]!.Type != JTokenType.Integer ||
-                     (int)manifest["revision"]! < (int)manifest["minimumRevision"]!))
+                    (manifest["minimumRevision"].Type != JTokenType.Integer ||
+                     (int)manifest["revision"] < (int)manifest["minimumRevision"]))
                 {
                     throw new Exception();
                 }
 
-                var id = (string)manifest["keyId"]!;
+                var id = (string)manifest["keyId"];
                 if (!scriptKeys.TryGetValue(id, out var pem) ||
-                    !Protocol.Verify(pem, (string)data["signedPayload"]!,
-                                     (string)data["signature"]!) ||
+                    !Protocol.Verify(pem, (string)data["signedPayload"],
+                                     (string)data["signature"]) ||
                     !JToken.DeepEquals(data["manifest"], manifest) ||
-                    (string?)manifest["appId"] != appId || (string?)manifest["name"] != name ||
+                    (string)manifest["appId"] != appId || (string)manifest["name"] != name ||
                     (revision.HasValue && (int?)manifest["revision"] != revision) ||
-                    (string?)manifest["sha256"] != Protocol.Hash((string)data["content"]!) ||
-                    (int?)manifest["bytes"] != Encoding.UTF8.GetByteCount((string)data["content"]!))
+                    (string)manifest["sha256"] != Protocol.Hash((string)data["content"]) ||
+                    (int?)manifest["bytes"] != Encoding.UTF8.GetByteCount((string)data["content"]))
                 {
                     throw new Exception();
                 }
@@ -1099,7 +1108,7 @@ namespace AuthlyXSDK
 
                 var challenge = (JObject)(await Send("/v3/offline/challenge", new JObject(), true,
                                                      false, cancel)
-                                              .ConfigureAwait(false))["data"]!;
+                                              .ConfigureAwait(false))["data"];
                 var proof = Protocol.Sign(
                     seed,
                     Protocol.Json(
@@ -1128,12 +1137,12 @@ namespace AuthlyXSDK
 
                 try
                 {
-                    options.Storage.Save(RecordName(slot!),
+                    options.Storage.Save(RecordName(slot),
                                          record.ToString(Newtonsoft.Json.Formatting.None));
                     var list = Slots();
-                    if (!list.Contains(slot!))
+                    if (!list.Contains(slot))
                     {
-                        list.Add(slot!);
+                        list.Add(slot);
                     }
 
                     SaveSlots(list);
@@ -1154,7 +1163,7 @@ namespace AuthlyXSDK
         }
         private long RecordNow(JObject record) =>
             serverEpoch != 0 ? TrustedNow()
-                             : (long)record["trustedTime"]! + WallNow() - (long)record["localTime"]!;
+                             : (long)record["trustedTime"] + WallNow() - (long)record["localTime"];
         private Result<SessionInfo> OfflineLogin(string type, string username, string password,
                                                  string license)
         {
@@ -1176,10 +1185,10 @@ namespace AuthlyXSDK
 
             if (type != "device")
             {
-                var expected = Encoding.UTF8.GetBytes((string?)record["verifier"] ?? "");
+                var expected = Encoding.UTF8.GetBytes((string)record["verifier"] ?? "");
                 var actual = Encoding.UTF8.GetBytes(
                     Verifier(type == "user" ? password : license,
-                             Convert.FromBase64String((string?)record["salt"] ?? "")));
+                             Convert.FromBase64String((string)record["salt"] ?? "")));
                 int difference = expected.Length ^ actual.Length;
                 for (int i = 0; i < Math.Min(expected.Length, actual.Length); i++)
                 {
@@ -1202,8 +1211,8 @@ namespace AuthlyXSDK
                 Anchor(RecordNow(record));
             }
 
-            appId = (string?)record["appId"];
-            identityId = (string?)record["identityId"];
+            appId = (string)record["appId"];
+            identityId = (string)record["identityId"];
             slot = name;
             offline = record;
             offlineSession = true;
@@ -1237,7 +1246,7 @@ namespace AuthlyXSDK
                 {
                     offline["trustedTime"] = RecordNow(offline);
                     offline["localTime"] = WallNow();
-                    options.Storage.Save(RecordName(slot!),
+                    options.Storage.Save(RecordName(slot),
                                          offline.ToString(Newtonsoft.Json.Formatting.None));
                 }
                 catch
@@ -1252,34 +1261,34 @@ namespace AuthlyXSDK
         {
             try
             {
-                if (WallNow() < anchorWall || WallNow() < (long)record["localTime"]!)
+                if (WallNow() < anchorWall || WallNow() < (long)record["localTime"])
                 {
                     return false;
                 }
 
-                var permit = (JObject)record["permit"]!;
-                string payload = (string)permit["signedPayload"]!;
+                var permit = (JObject)record["permit"];
+                string payload = (string)permit["signedPayload"];
                 if (payload.Length > 4096)
                 {
                     return false;
                 }
 
                 var claims = Protocol.Parse(payload);
-                string id = (string)claims["keyId"]!;
+                string id = (string)claims["keyId"];
                 if (!offlineKeys.TryGetValue(id, out var pem) || Protocol.KeyId(pem) != id ||
-                    !Protocol.Verify(pem, payload, (string)permit["signature"]!))
+                    !Protocol.Verify(pem, payload, (string)permit["signature"]))
                 {
                     return false;
                 }
 
-                long now = RecordNow(record), issued = (long)claims["issuedAt"]!,
-                     expires = (long)claims["expiresAt"]!;
-                return (string?)claims["type"] == "authlyx.offline.v1" &&
-                       (string?)claims["appId"] == (string?)record["appId"] &&
-                       (string?)claims["subjectId"] == (string?)record["identityId"] &&
-                       (string?)claims["installationKeyHash"] == installationHash &&
+                long now = RecordNow(record), issued = (long)claims["issuedAt"],
+                     expires = (long)claims["expiresAt"];
+                return (string)claims["type"] == "authlyx.offline.v1" &&
+                       (string)claims["appId"] == (string)record["appId"] &&
+                       (string)claims["subjectId"] == (string)record["identityId"] &&
+                       (string)claims["installationKeyHash"] == installationHash &&
                        now >= issued && now < expires && expires > issued &&
-                       expires - issued <= 2592000000L && now >= (long)record["trustedTime"]!;
+                       expires - issued <= 2592000000L && now >= (long)record["trustedTime"];
             }
             catch
             {
@@ -1421,12 +1430,12 @@ namespace AuthlyXSDK
     public sealed class AuthlyXException : Exception
     {
         public string Code { get; }
-        public string? RequestId { get; }
+        public string RequestId { get; }
         public int Status { get; }
         public FailureKind Kind { get; }
-        public new JToken? Data { get; }
+        public new JToken Data { get; }
         public AuthlyXException(string code, string message, FailureKind kind, int status = 0,
-                                string? requestId = null, JToken? data = null)
+                                string requestId = null, JToken data = null)
             : base(message)
         {
             Data = data;
@@ -1442,7 +1451,7 @@ namespace AuthlyXSDK
         public string Code { get; internal set; } = "";
         public string Message { get; internal set; } = "";
         public string RequestId { get; internal set; } = "";
-        public T Data { get; internal set; } = default!;
+        public T Data { get; internal set; } = default;
         public bool ok => Success;
         public bool failed => !Success;
         public string code => Code;
@@ -1451,9 +1460,9 @@ namespace AuthlyXSDK
         public T data => Data;
         public override string ToString() => Code;
         internal static Result<T> From(JObject value) => new Result<T> {
-            Success = (bool)value["success"]!, Code = (string)value["code"]!,
-            Message = (string)value["message"]!, RequestId = (string)value["requestId"]!,
-            Data = value["data"]!.ToObject<T>()!
+            Success = (bool)value["success"], Code = (string)value["code"],
+            Message = (string)value["message"], RequestId = (string)value["requestId"],
+            Data = value["data"].ToObject<T>()
         };
     }
     public sealed class UserData
@@ -1477,15 +1486,15 @@ namespace AuthlyXSDK
         public int DeviceLimit { get; private set; }
         public IReadOnlyList<string> Features { get; private set; } =
             new List<string>().AsReadOnly();
-        public IReadOnlyDictionary<string, object?> Metadata { get; private set; } =
-            new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(
-                new Dictionary<string, object?>());
-        public IReadOnlyDictionary<string, object?> FeatureValues { get; private set; } =
-            new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(
-                new Dictionary<string, object?>());
+        public IReadOnlyDictionary<string, object> Metadata { get; private set; } =
+            new System.Collections.ObjectModel.ReadOnlyDictionary<string, object>(
+                new Dictionary<string, object>());
+        public IReadOnlyDictionary<string, object> FeatureValues { get; private set; } =
+            new System.Collections.ObjectModel.ReadOnlyDictionary<string, object>(
+                new Dictionary<string, object>());
         internal void UpdateAccess(JObject data)
         {
-            FeatureValues = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(
+            FeatureValues = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object>(
                 (data["featureValues"] as JObject ?? new JObject())
                     .Properties()
                     .ToDictionary(value => value.Name, value => value.Value.Type == JTokenType.Null
@@ -1494,11 +1503,11 @@ namespace AuthlyXSDK
             Features = ((data["features"] as JArray)
                             ?.Values<string>()
                             .Where(value => value != null)
-                            .Select(value => value!)
+                            .Select(value => value)
                             .ToList() ??
                         new List<string>())
                            .AsReadOnly();
-            Metadata = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object?>(
+            Metadata = new System.Collections.ObjectModel.ReadOnlyDictionary<string, object>(
                 (data["metadata"] as JObject ?? new JObject())
                     .Properties()
                     .ToDictionary(value => value.Name, value => value.Value.Type == JTokenType.Null
@@ -1511,30 +1520,30 @@ namespace AuthlyXSDK
         internal static UserData From(JObject data)
         {
             var identity = data["identity"] as JObject ?? new JObject();
-            var type = (string?)identity["type"] ?? "";
+            var type = (string)identity["type"] ?? "";
             var result =
-                new UserData { Id = (string?)data["identityId"] ?? "",
+                new UserData { Id = (string)data["identityId"] ?? "",
                                LoginType = type,
-                               Username = type == "user" ? (string?)identity["name"] ?? "" : "",
+                               Username = type == "user" ? (string)identity["name"] ?? "" : "",
                                LicenseKey =
-                                   (string?)identity["licenseKey"] ??
-                                   (type == "license" ? (string?)identity["name"] ?? "" : ""),
-                               Email = (string?)identity["email"] ?? "",
-                               SID = (string?)identity["systemId"] ?? "",
-                               Plan = (string?)identity["plan"] ?? "",
-                               IpAddress = (string?)identity["ipAddress"] ?? "",
-                               Country = (string?)identity["country"] ?? "",
+                                   (string)identity["licenseKey"] ??
+                                   (type == "license" ? (string)identity["name"] ?? "" : ""),
+                               Email = (string)identity["email"] ?? "",
+                               SID = (string)identity["systemId"] ?? "",
+                               Plan = (string)identity["plan"] ?? "",
+                               IpAddress = (string)identity["ipAddress"] ?? "",
+                               Country = (string)identity["country"] ?? "",
                                ExpiryDate = Date(identity["expiry"]),
                                RegisteredAt = Date(identity["registeredAt"]),
                                LastLogin = Date(identity["lastLogin"]),
                                IsLifetime = identity["expiry"] == null ||
-                                            identity["expiry"]!.Type == JTokenType.Null,
+                                            identity["expiry"].Type == JTokenType.Null,
                                DeviceLimit = (int?)identity["deviceLimit"] ?? 0 };
             result.UpdateAccess(identity);
             return result;
         }
-        private static DateTimeOffset? Date(JToken? value) =>
-            DateTimeOffset.TryParse((string?)value, CultureInfo.InvariantCulture,
+        private static DateTimeOffset? Date(JToken value) =>
+            DateTimeOffset.TryParse((string)value, CultureInfo.InvariantCulture,
                                     DateTimeStyles.RoundtripKind, out var date)
                 ? date
                 : (DateTimeOffset?)null;
@@ -1542,7 +1551,7 @@ namespace AuthlyXSDK
 
     public sealed class SessionInfo
     {
-        public JObject? Identity { get; set; }
+        public JObject Identity { get; set; }
         public string SessionId { get; set; } = "";
         public string IdentityId { get; set; } = "";
         public string Application { get; set; } = "";
@@ -1578,13 +1587,13 @@ namespace AuthlyXSDK
             case JTokenType.Array:
                 return "[" + string.Join(",", ((JArray)value).Select(Json)) + "]";
             case JTokenType.String:
-                return Quote((string)value!);
+                return Quote((string)value);
             case JTokenType.Boolean:
                 return (bool)value ? "true" : "false";
             case JTokenType.Null:
                 return "null";
             case JTokenType.Integer:
-                return ((JValue)value).Value!.ToString()!;
+                return ((JValue)value).Value.ToString();
             default:
                 throw new ArgumentException("Only strings, integers, booleans, null, arrays and " +
                                             "objects are supported in protocol requests.");
@@ -1719,23 +1728,23 @@ namespace AuthlyXSDK
             serverTime = default;
             try
             {
-                var proof = (JObject)outer["verification"]!;
-                string id = (string)proof["keyId"]!, payload = (string)proof["signedPayload"]!;
+                var proof = (JObject)outer["verification"];
+                string id = (string)proof["keyId"], payload = (string)proof["signedPayload"];
                 if (payload.Length > 2000000 || !keys.TryGetValue(id, out var pem) ||
-                    KeyId(pem) != id || !Verify(pem, payload, (string)proof["signature"]!))
+                    KeyId(pem) != id || !Verify(pem, payload, (string)proof["signature"]))
                 {
                     throw new Exception();
                 }
 
                 var signed = Parse(payload);
-                var request = (JObject) signed["request"]!;
+                var request = (JObject) signed["request"];
                 var envelope = (JObject)outer.DeepClone();
                 envelope.Remove("verification");
-                if ((string?) signed["type"] != "authlyx.response.v3" ||
-                    (string?) signed["keyId"] != id || (int?) signed["httpStatus"] != status ||
-                    (string?)request["method"] != "POST" || (string?)request["path"] != path ||
-                    (string?)request["nonce"] != nonce ||
-                    (string?)request["bodySha256"] != Hash(body) ||
+                if ((string) signed["type"] != "authlyx.response.v3" ||
+                    (string) signed["keyId"] != id || (int?) signed["httpStatus"] != status ||
+                    (string)request["method"] != "POST" || (string)request["path"] != path ||
+                    (string)request["nonce"] != nonce ||
+                    (string)request["bodySha256"] != Hash(body) ||
                     !JToken.DeepEquals(signed["response"], envelope) ||
                     envelope["message"]?.Type != JTokenType.String ||
                     envelope["success"]?.Type != JTokenType.Boolean ||
@@ -1745,10 +1754,10 @@ namespace AuthlyXSDK
                     throw new Exception();
                 }
 
-                serverTime = DateTimeOffset.Parse((string) signed["serverTime"]!,
+                serverTime = DateTimeOffset.Parse((string) signed["serverTime"],
                                                   CultureInfo.InvariantCulture,
                                                   DateTimeStyles.RoundtripKind);
-                return (JObject) signed["response"]!;
+                return (JObject) signed["response"];
             }
             catch
             {
@@ -1761,7 +1770,7 @@ namespace AuthlyXSDK
 
     public interface IProtectedStore
     {
-        string? Load(string name);
+        string Load(string name);
         void Save(string name, string value);
         void Delete(string name);
     }
@@ -1778,7 +1787,7 @@ namespace AuthlyXSDK
         }
         private string FileName(string name) => Path.Combine(directory,
                                                              Protocol.Hash(name) + ".dat");
-        public string? Load(string name)
+        public string Load(string name)
         {
             var path = FileName(name);
             if (!File.Exists(path))
@@ -1792,8 +1801,7 @@ namespace AuthlyXSDK
                 throw new IOException("Protected state is too large.");
             }
 
-            return Encoding.UTF8.GetString(ProtectedData.Unprotect(
-                value, Encoding.UTF8.GetBytes(name), DataProtectionScope.CurrentUser));
+            return Encoding.UTF8.GetString(WindowsDataProtection.Unprotect(value, Encoding.UTF8.GetBytes(name)));
         }
         public void Save(string name, string value)
         {
@@ -1801,9 +1809,8 @@ namespace AuthlyXSDK
             var temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                var bytes = ProtectedData.Protect(Encoding.UTF8.GetBytes(value),
-                                                  Encoding.UTF8.GetBytes(name),
-                                                  DataProtectionScope.CurrentUser);
+                var bytes = WindowsDataProtection.Protect(Encoding.UTF8.GetBytes(value),
+                                                          Encoding.UTF8.GetBytes(name));
                 using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write,
                                                    FileShare.None))
                 {
@@ -1839,7 +1846,7 @@ namespace AuthlyXSDK
     public sealed class MemoryStore : IProtectedStore
     {
         private readonly Dictionary<string, string> values = new Dictionary<string, string>();
-        public string? Load(string name)
+        public string Load(string name)
         {
             lock (values)
             {
@@ -1875,7 +1882,7 @@ namespace AuthlyXSDK
             new Dictionary<string, string>();
         public IReadOnlyDictionary<string, string> ScriptKeys { get; set; } =
             new Dictionary<string, string>();
-        public IProtectedStore Storage { get; set; } = null!;
+        public IProtectedStore Storage { get; set; } = null;
         public TimeSpan RequestBudget { get; set; } = TimeSpan.FromSeconds(8);
         public bool AutomaticHeartbeat { get; set; } = true;
         public bool UpdatePrompt { get; set; } = true;
@@ -1886,9 +1893,9 @@ namespace AuthlyXSDK
     internal static class DeviceDetails
     {
         [DllImport("kernel32.dll")]
-        private static extern uint GetSystemFirmwareTable(uint provider, uint id, byte[]? buffer, uint size);
+        private static extern uint GetSystemFirmwareTable(uint provider, uint id, byte[] buffer, uint size);
 
-        private static string Clean(string? value)
+        private static string Clean(string value)
         {
             var text = new StringBuilder();
             foreach (char c in value ?? "")
@@ -1948,6 +1955,87 @@ namespace AuthlyXSDK
             }
             return new JObject { ["name"] = Clean(Environment.MachineName), ["type"] = type,
                                  ["baseboard"] = Clean(baseboard), ["uuid"] = Clean(uuid) };
+        }
+    }
+
+    internal static class WindowsDataProtection
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DataBlob
+        {
+            public int Size;
+            public IntPtr Data;
+        }
+
+        private const int UiForbidden = 0x1;
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CryptProtectData(ref DataBlob input, string description, ref DataBlob entropy,
+                                                    IntPtr reserved, IntPtr prompt, int flags, ref DataBlob output);
+
+        [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+        private static extern bool CryptUnprotectData(ref DataBlob input, IntPtr description, ref DataBlob entropy,
+                                                      IntPtr reserved, IntPtr prompt, int flags, ref DataBlob output);
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        public static byte[] Protect(byte[] data, byte[] entropy)
+        {
+            return Run(data, entropy, true);
+        }
+
+        public static byte[] Unprotect(byte[] data, byte[] entropy)
+        {
+            return Run(data, entropy, false);
+        }
+
+        private static byte[] Run(byte[] data, byte[] entropy, bool protect)
+        {
+            var input = Pin(data);
+            var extra = Pin(entropy);
+            var output = new DataBlob();
+            try
+            {
+                var ok = protect
+                    ? CryptProtectData(ref input, null, ref extra, IntPtr.Zero, IntPtr.Zero, UiForbidden, ref output)
+                    : CryptUnprotectData(ref input, IntPtr.Zero, ref extra, IntPtr.Zero, IntPtr.Zero, UiForbidden, ref output);
+                if (!ok)
+                {
+                    throw new CryptographicException(Marshal.GetLastWin32Error());
+                }
+                var result = new byte[output.Size];
+                Marshal.Copy(output.Data, result, 0, output.Size);
+                return result;
+            }
+            finally
+            {
+                Free(input);
+                Free(extra);
+                if (output.Data != IntPtr.Zero)
+                {
+                    LocalFree(output.Data);
+                }
+            }
+        }
+
+        private static DataBlob Pin(byte[] bytes)
+        {
+            var blob = new DataBlob { Size = bytes == null ? 0 : bytes.Length, Data = IntPtr.Zero };
+            if (blob.Size > 0)
+            {
+                blob.Data = Marshal.AllocHGlobal(blob.Size);
+                Marshal.Copy(bytes, 0, blob.Data, blob.Size);
+            }
+            return blob;
+        }
+
+        private static void Free(DataBlob blob)
+        {
+            if (blob.Data != IntPtr.Zero)
+            {
+                Marshal.FreeHGlobal(blob.Data);
+            }
         }
     }
 }
