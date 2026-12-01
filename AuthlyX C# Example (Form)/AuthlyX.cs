@@ -1,4 +1,4 @@
-// AuthlyX C# SDK Version 3.0 BETA
+// AuthlyX C# SDK Version 3.0.1 BETA
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
